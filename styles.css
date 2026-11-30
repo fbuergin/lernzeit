@@ -229,6 +229,40 @@ main {
 .timeline .now { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--danger); }
 .tl-axis { position: relative; height: 16px; margin-top: 4px; font-size: 11px; color: var(--text2); }
 .tl-axis span { position: absolute; transform: translateX(-50%); }
+.timeline .seg { cursor: pointer; transition: filter .15s, box-shadow .15s; }
+.timeline .seg:hover, .timeline .seg.sel { filter: brightness(1.15); box-shadow: 0 0 0 2px var(--text) inset; z-index: 2; }
+.timeline.subj-lane { height: 16px; margin-top: 4px; border-radius: 6px; }
+.lane-lbl { font-size: 10.5px; font-weight: 600; color: var(--text2); margin-top: 6px; text-transform: uppercase; letter-spacing: .04em; }
+.tl-detail { margin-top: 10px; padding: 10px 12px; border-radius: 14px; background: var(--fill); font-size: 14px; min-height: 42px; }
+.tl-d-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tl-d-title .dot { width: 9px; height: 9px; border-radius: 50%; }
+.tl-d-meta { color: var(--text2); margin-top: 3px; font-variant-numeric: tabular-nums; }
+.tl-d-meta b { color: var(--text); }
+
+/* Fächer */
+.subj-tag {
+  display: inline-block; font-size: 12px; font-weight: 650; padding: 2px 8px; border-radius: 999px; vertical-align: middle;
+  background: color-mix(in srgb, var(--sc) 22%, transparent); color: var(--text);
+}
+.chip.subj.on { background: var(--sc); color: #fff; }
+.subj-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.subj-btn {
+  height: 58px; border-radius: 18px; font-size: 17px; font-weight: 650;
+  background: color-mix(in srgb, var(--sc) 20%, transparent);
+  border: 1.5px solid color-mix(in srgb, var(--sc) 55%, transparent);
+  transition: transform .12s;
+}
+.subj-btn:active { transform: scale(.96); }
+.subj-btn.none { --sc: #8E8E93; grid-column: 1 / -1; font-weight: 550; color: var(--text2); }
+.parts-line { display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: center; margin-top: 10px; font-size: 13px; color: var(--text2); font-variant-numeric: tabular-nums; }
+.parts-line.left { justify-content: flex-start; padding: 0 6px; }
+.parts-line i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+.seg-row { display: flex; gap: 8px; margin-bottom: 14px; }
+.seg-row .segment { flex: 1; margin-bottom: 0; }
+.track.stacked { display: flex; background: none; }
+.track.stacked div { height: 100%; }
+.track.stacked div:first-child { border-radius: 4px 0 0 4px; }
+.track.stacked div:last-child { border-radius: 0 4px 4px 0; }
 
 .bars { display: flex; align-items: flex-end; gap: 8px; height: 170px; position: relative; padding-top: 18px; }
 .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; height: 100%; justify-content: flex-end; }

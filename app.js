@@ -15,9 +15,14 @@ const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 /* ---------------- Zustand ---------------- */
+const DEFAULT_SUBJECTS = ['Mechanik', 'EDMS', 'Chemie', 'Analysis', 'Informatik'];
+const UEBUNG_SUB = { id: 'uebung', name: 'Übungsstunde', emoji: '👥', color: '#30D158' };
+const NO_SUBJ = '__none__';
+const SUBJ_PALETTE = ['#FF9F0A', '#30D158', '#32ADE6', '#BF5AF2', '#FF375F', '#5E5CE6', '#64D2FF', '#FFD60A', '#AC8E68'];
+
 function defaultState() {
   return {
-    v: 1,
+    v: 2,
     settings: { goalMin: 240 },
     categories: [
       {
@@ -25,16 +30,28 @@ function defaultState() {
         subs: [
           { id: 'lernen', name: 'Lernen', emoji: '📖', color: '#5E5CE6' },
           { id: 'serie', name: 'Serie bearbeiten', emoji: '✍️', color: '#BF5AF2' },
-          { id: 'vorlesung', name: 'Vorlesung schauen', emoji: '🎧', color: '#32ADE6' }
+          { id: 'vorlesung', name: 'Vorlesung schauen', emoji: '🎧', color: '#32ADE6' },
+          { ...UEBUNG_SUB }
         ]
       },
       { id: 'hoersaal', name: 'Vorlesung (Hörsaal)', emoji: '🏛️', color: '#FF9F0A', study: true, archived: false, subs: [] },
       { id: 'gym', name: 'Gym', emoji: '🏋️', color: '#FF375F', study: false, archived: false, subs: [] }
     ],
-    subjects: [],
+    subjects: DEFAULT_SUBJECTS.slice(),
     sessions: [],
     active: null
   };
+}
+
+// Ältere Datenstände auf den aktuellen bringen (Fächer + Übungsstunde).
+function migrate(s) {
+  if ((s.v || 1) < 2) {
+    const lernen = s.categories.find((c) => c.id === 'lernen');
+    if (lernen && !lernen.subs.some((x) => x.id === UEBUNG_SUB.id)) lernen.subs.push({ ...UEBUNG_SUB });
+    for (const sub of DEFAULT_SUBJECTS) if (!s.subjects.includes(sub)) s.subjects.push(sub);
+    s.v = 2;
+  }
+  return s;
 }
 
 function load() {
@@ -43,11 +60,19 @@ function load() {
     if (raw) {
       const s = JSON.parse(raw);
       const d = defaultState();
-      return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } };
+      return migrate({ ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } });
     }
   } catch (e) { console.warn(e); }
   return defaultState();
 }
+
+function subjectColor(s) {
+  if (!s || s === NO_SUBJ) return '#8E8E93';
+  let i = state.subjects.indexOf(s);
+  if (i < 0) i = [...s].reduce((h, ch) => h + ch.charCodeAt(0), 0);
+  return SUBJ_PALETTE[i % SUBJ_PALETTE.length];
+}
+const subjectName = (s) => (!s || s === NO_SUBJ ? 'Ohne Fach' : s);
 let state = load();
 function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
@@ -59,6 +84,7 @@ const ui = {
   statsMode: 'week',
   statsAnchor: Date.now(),
   statsFilter: 'all',
+  statsGroup: 'act',
   histDays: 21,
   pendingStart: null
 };
@@ -122,12 +148,33 @@ const selectableActs = () => state.categories.filter((c) => !c.archived).flatMap
 const activePauseMs = (a = state.active, now = Date.now()) => a ? a.pauseMs + (a.pausedAt ? now - a.pausedAt : 0) : 0;
 const activeNetMs = (now = Date.now()) => state.active ? now - state.active.start - activePauseMs(state.active, now) : 0;
 
+// Ein laufender Block besteht aus Abschnitten – bei jedem Fachwechsel beginnt ein neuer.
+function partsOf(a) {
+  return a.parts && a.parts.length ? a.parts : [{ subject: a.subject || null, start: a.start, pauseMs: a.pauseMs || 0 }];
+}
+function ensureParts(a) {
+  if (!a.parts || !a.parts.length) a.parts = partsOf(a);
+  return a.parts;
+}
+function partSessions(a, end) {
+  const parts = partsOf(a);
+  const curPause = a.pausedAt ? Math.max(0, end - a.pausedAt) : 0;
+  return parts.map((p, i) => {
+    const last = i === parts.length - 1;
+    const pe = last ? end : parts[i + 1].start;
+    return { subject: p.subject || null, start: p.start, end: Math.max(pe, p.start), trackedMs: p.pauseMs + (last ? curPause : 0) };
+  });
+}
+
 function allSessions() {
   const list = state.sessions.slice();
   const a = state.active;
   if (a) {
     const now = Date.now();
-    list.push({ id: a.id, cat: a.cat, sub: a.sub, subject: a.subject, start: a.start, end: now, pauseMin: activePauseMs(a, now) / MIN, live: true });
+    partSessions(a, now).forEach((p, i) => list.push({
+      id: `${a.id}#${i}`, cat: a.cat, sub: a.sub, subject: p.subject, start: p.start, end: p.end,
+      pauseMin: p.trackedMs / MIN, live: true
+    }));
   }
   return list;
 }
@@ -144,13 +191,18 @@ function netIn(s, a, b) {
 }
 
 function aggregate(a, b, sessions = allSessions()) {
-  const r = { total: 0, study: 0, pause: 0, count: 0, byAct: {}, bySubject: {}, longest: 0 };
+  const r = { total: 0, study: 0, pause: 0, count: 0, byAct: {}, bySubject: {}, subjAct: {}, longest: 0 };
   for (const s of sessions) {
     if (s.end <= a || s.start >= b) continue;
     const m = netIn(s, a, b);
     const act = actOf(s);
     r.total += m;
-    if (act.study) r.study += m;
+    if (act.study) {
+      r.study += m;
+      const sk = s.subject || NO_SUBJ;
+      r.subjAct[sk] ||= {};
+      r.subjAct[sk][act.key] = (r.subjAct[sk][act.key] || 0) + m;
+    }
     r.byAct[act.key] = (r.byAct[act.key] || 0) + m;
     if (s.subject) r.bySubject[s.subject] = (r.bySubject[s.subject] || 0) + m;
     if (s.start >= a) {
@@ -169,6 +221,18 @@ function filterActs(byAct) {
     .map(([k, v]) => ({ act: ACTS[k] || { key: k, name: 'Gelöscht', emoji: '❔', color: '#8E8E93' }, min: v }))
     .sort((x, y) => y.min - x.min);
 }
+// Diagramm-Einträge je nach Gruppierung (Aktivitäten oder Fächer)
+function groupItems(ag) {
+  if (ui.statsGroup !== 'subject') return filterActs(ag.byAct);
+  return Object.entries(ag.subjAct)
+    .map(([s, acts]) => ({
+      act: { key: 's:' + s, name: subjectName(s), emoji: '📘', color: subjectColor(s) },
+      min: Object.values(acts).reduce((x, y) => x + y, 0)
+    }))
+    .filter((x) => x.min > 0.5)
+    .sort((x, y) => y.min - x.min);
+}
+const sumMin = (items) => items.reduce((s, x) => s + x.min, 0);
 
 // Lernminuten pro Tag (für Streaks & Kalender)
 function studyByDay(sessions = allSessions()) {
@@ -221,6 +285,7 @@ const main = $('#main');
 
 function render() {
   ACTS = buildActs();
+  TL = {};
   $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
   const titles = { today: 'Heute', stats: 'Statistik', history: 'Verlauf', settings: 'Einstellungen' };
   $('#title').textContent = titles[ui.tab];
@@ -246,12 +311,17 @@ function activeCard() {
   const a = state.active;
   if (!a) return '';
   const act = actOf(a);
+  const parts = partSessions(a, Date.now());
+  const partLine = parts.length > 1
+    ? `<div class="parts-line">${parts.map((p) => `<span><i style="background:${subjectColor(p.subject)}"></i>${esc(subjectName(p.subject))} ${fmtShort((p.end - p.start - p.trackedMs) / MIN)}</span>`).join('')}</div>`
+    : '';
   const chips = state.subjects.length && act.study
-    ? `<div class="chips" style="margin-top:4px">${state.subjects.map((s) => `<button class="chip ${a.subject === s ? 'on' : ''}" data-action="activeSubject" data-v="${esc(s)}">${esc(s)}</button>`).join('')}</div>`
+    ? `<div class="form-title" style="text-align:center;margin:8px 0 8px">Fach · tippen zum Wechseln</div>
+       <div class="chips">${state.subjects.map((s) => `<button class="chip subj ${a.subject === s ? 'on' : ''}" style="--sc:${subjectColor(s)}" data-action="activeSubject" data-v="${esc(s)}">${esc(s)}</button>`).join('')}</div>${partLine}`
     : '';
   return `<section class="glass card active-card" style="--c:${act.color}">
     <div class="active-top"><span class="pulse ${a.pausedAt ? 'paused' : ''}"></span><span>${a.pausedAt ? 'Pausiert' : 'Läuft'} · seit ${fmtClock(a.start)}</span></div>
-    <div class="active-name">${act.emoji} ${esc(act.name)}</div>
+    <div class="active-name">${act.emoji} ${esc(act.name)}${a.subject ? ` <span class="subj-tag" style="--sc:${subjectColor(a.subject)}">${esc(a.subject)}</span>` : ''}</div>
     <div class="timer" id="timer">${fmtTimer(activeNetMs())}</div>
     <div class="timer-sub" id="timerSub">${pauseText()}</div>
     ${chips}
@@ -324,9 +394,21 @@ function sessionRow(s) {
   </button>`;
 }
 
+let TL = {}, tlSeq = 0;
+function tlDetailHtml(s) {
+  const act = actOf(s);
+  const net = (s.end - s.start) / MIN - (s.pauseMin || 0);
+  return `<div class="tl-d-title"><span class="dot" style="background:${act.color}"></span>${act.emoji} <b>${esc(act.name)}</b>
+      ${s.subject ? `<span class="subj-tag" style="--sc:${subjectColor(s.subject)}">${esc(s.subject)}</span>` : ''}</div>
+    <div class="tl-d-meta">${fmtClock(s.start)} – ${s.live ? 'jetzt' : fmtClock(s.end)} · <b>${fmtDur(net)}</b> netto${s.pauseMin >= 1 ? ` · ${Math.round(s.pauseMin)} min Pause` : ''}</div>
+    ${s.note ? `<div class="tl-d-meta">📝 ${esc(s.note)}</div>` : ''}`;
+}
+
 function timelineHtml(d0) {
   const d1 = addDays(d0, 1), now = Date.now();
-  const ss = allSessions().filter((s) => s.end > d0 && s.start < d1);
+  const ss = allSessions().filter((s) => s.end > d0 && s.start < d1).sort((x, y) => x.start - y.start);
+  const tl = 'tl' + (++tlSeq);
+  TL[tl] = ss;
   let sh = 7, eh = 22;
   for (const s of ss) {
     sh = Math.min(sh, Math.floor((Math.max(s.start, d0) - d0) / HOUR));
@@ -335,18 +417,26 @@ function timelineHtml(d0) {
   sh = clamp(sh, 0, 23); eh = clamp(eh, sh + 1, 24);
   const a = d0 + sh * HOUR, span = (eh - sh) * HOUR;
   const pct = (t) => clamp((t - a) / span * 100, 0, 100);
-  let segs = ss.map((s) => {
+  const seg = (s, i, color) => {
     const l = pct(Math.max(s.start, d0)), r = pct(Math.min(s.end, d1));
-    return `<div class="seg" style="left:${l}%;width:${Math.max(r - l, 0.6)}%;background:${actOf(s).color}"></div>`;
-  }).join('');
-  if (now >= a && now < a + span) segs += `<div class="now" style="left:${pct(now)}%"></div>`;
+    return `<div class="seg" data-action="tlSeg" data-tl="${tl}" data-i="${i}" style="left:${l}%;width:${Math.max(r - l, 0.6)}%;background:${color}"></div>`;
+  };
+  let segs = ss.map((s, i) => seg(s, i, actOf(s).color)).join('');
+  const nowLine = now >= a && now < a + span ? `<div class="now" style="left:${pct(now)}%"></div>` : '';
+  const hasSubj = ss.some((s) => s.subject);
+  const subjLane = hasSubj
+    ? `<div class="lane-lbl">Fächer</div><div class="timeline subj-lane">${ss.map((s, i) => (s.subject ? seg(s, i, subjectColor(s.subject)) : '')).join('')}${nowLine}</div>`
+    : '';
   const step = eh - sh > 12 ? 3 : 2;
   let axis = '';
   for (let hh = sh; hh <= eh; hh += step) axis += `<span style="left:${(hh - sh) / (eh - sh) * 100}%">${hh}</span>`;
   const legend = [...new Set(ss.map((s) => actOf(s).key))].map((k) => ACTS[k] || actOf({ cat: k }));
-  return `<div class="timeline">${segs}</div><div class="tl-axis">${axis}</div>
-    ${ss.length ? `<div class="chips left" style="margin-top:8px">${legend.map((x) => `<span class="small muted" style="display:inline-flex;align-items:center;gap:5px"><span style="width:8px;height:8px;border-radius:50%;background:${x.color}"></span>${esc(x.name)}</span>`).join('')}</div>`
-      : '<div class="small muted" style="margin-top:6px">Noch nichts erfasst.</div>'}`;
+  const subjLegend = [...new Set(ss.map((s) => s.subject).filter(Boolean))];
+  const dot = (c, n) => `<span class="small muted" style="display:inline-flex;align-items:center;gap:5px"><span style="width:8px;height:8px;border-radius:50%;background:${c}"></span>${esc(n)}</span>`;
+  if (!ss.length) return `<div class="timeline">${nowLine}</div><div class="tl-axis">${axis}</div><div class="small muted" style="margin-top:6px">Noch nichts erfasst.</div>`;
+  return `<div class="timeline">${segs}${nowLine}</div>${subjLane}<div class="tl-axis">${axis}</div>
+    <div class="chips left" style="margin-top:8px">${legend.map((x) => dot(x.color, x.name)).join('')}${subjLegend.map((s) => dot(subjectColor(s), s)).join('')}</div>
+    <div class="tl-detail" id="${tl}-d"><span class="muted small">Tippe auf einen Block, um Zeiten & Fach zu sehen.</span></div>`;
 }
 
 /* ---------- Statistik ---------- */
@@ -406,6 +496,22 @@ function breakdownHtml(items) {
     <div class="track"><div class="fill" style="width:${x.min / items[0].min * 100}%;background:${x.act.color}"></div></div></div>`).join('')}</div>`;
 }
 
+function subjectAnalysisHtml(ag) {
+  const rows = Object.entries(ag.subjAct).map(([s, acts]) => {
+    const list = Object.entries(acts).filter(([, v]) => v > 0.5)
+      .map(([k, v]) => ({ act: ACTS[k] || { name: 'Gelöscht', emoji: '❔', color: '#8E8E93' }, min: v }))
+      .sort((x, y) => y.min - x.min);
+    return { s, total: sumMin(list), list };
+  }).filter((r) => r.total >= 1).sort((x, y) => y.total - x.total);
+  if (!rows.length) return '<div class="empty">Noch keine Lernzeit in diesem Zeitraum.<br>Wähle beim Starten ein Fach aus.</div>';
+  const max = rows[0].total, all = sumMin(rows.map((r) => ({ min: r.total })));
+  return `<div class="breakdown">${rows.map((r) => `<div class="row">
+    <div class="top"><span style="display:inline-flex;align-items:center;gap:7px"><span class="dot" style="width:10px;height:10px;border-radius:50%;background:${subjectColor(r.s)}"></span><b>${esc(subjectName(r.s))}</b></span><span>${fmtDur(r.total)} · ${Math.round(r.total / all * 100)}%</span></div>
+    <div class="track stacked" style="width:${Math.max(r.total / max * 100, 4)}%">${r.list.map((x) => `<div style="width:${x.min / r.total * 100}%;background:${x.act.color}"></div>`).join('')}</div>
+    <div class="small muted" style="margin-top:5px">${r.list.map((x) => `${x.act.emoji} ${esc(x.act.name)} ${fmtShort(x.min)}`).join(' · ')}</div>
+  </div>`).join('')}</div>`;
+}
+
 function kpi(k, v, d) { return `<div class="kpi glass"><div class="k">${k}</div><div class="v">${v}</div>${d ? `<div class="d">${d}</div>` : ''}</div>`; }
 function delta(cur, prev) {
   if (prev < 1 && cur < 1) return '';
@@ -418,7 +524,8 @@ function viewStats() {
   const range = statsRange(), [a, b] = range;
   const now = Date.now();
   const ag = aggregate(a, b), pg = aggregate(...prevRange(range));
-  const items = filterActs(ag.byAct);
+  const items = groupItems(ag);
+  const centerSub = ui.statsGroup === 'subject' ? 'nach Fach' : ui.statsFilter === 'study' ? 'Lernen' : 'gesamt';
   const isFuture = b > now;
   let h = `<div class="fade-in">
     <div class="segment">${[['day', 'Tag'], ['week', 'Woche'], ['month', 'Monat']].map(([m, l]) => `<button class="${ui.statsMode === m ? 'on' : ''}" data-action="statsMode" data-v="${m}">${l}</button>`).join('')}</div>
@@ -427,7 +534,10 @@ function viewStats() {
       <div class="lbl">${statsLabel(range)}</div>
       <button class="arrow glass" data-action="statsNext" ${isFuture ? 'disabled' : ''}>${chevR}</button>
     </div>
-    <div class="segment" style="max-width:240px;margin:0 auto 14px">${[['all', 'Alles'], ['study', 'Nur Lernen']].map(([m, l]) => `<button class="${ui.statsFilter === m ? 'on' : ''}" data-action="statsFilter" data-v="${m}">${l}</button>`).join('')}</div>`;
+    <div class="seg-row">
+      <div class="segment">${[['act', 'Aktivitäten'], ['subject', 'Fächer']].map(([m, l]) => `<button class="${ui.statsGroup === m ? 'on' : ''}" data-action="statsGroup" data-v="${m}">${l}</button>`).join('')}</div>
+      ${ui.statsGroup === 'act' ? `<div class="segment">${[['all', 'Alles'], ['study', 'Nur Lernen']].map(([m, l]) => `<button class="${ui.statsFilter === m ? 'on' : ''}" data-action="statsFilter" data-v="${m}">${l}</button>`).join('')}</div>` : ''}
+    </div>`;
 
   // Tage im Zeitraum (bis heute) für Durchschnitt
   const elapsedDays = Math.max(1, Math.ceil((Math.min(b, addDays(sod(now), 1)) - a) / DAY));
@@ -448,36 +558,40 @@ function viewStats() {
   }
   h += '</div>';
 
+  const bucket = (s, e, extra) => {
+    const its = groupItems(aggregate(s, e));
+    return { ...extra, total: sumMin(its), segs: its.map((x) => ({ color: x.act.color, min: x.min })) };
+  };
+  const showGoal = ui.statsGroup === 'subject' || ui.statsFilter === 'study';
+
   if (ui.statsMode === 'day') {
-    h += `<section class="glass card"><h3>Verteilung</h3>${donutHtml(items, fmtShort(filteredMin(ag)), ui.statsFilter === 'study' ? 'Lernen' : 'gesamt')}</section>`;
     h += `<section class="glass card"><h3>Zeitstrahl</h3>${timelineHtml(a)}</section>`;
+    h += `<section class="glass card"><h3>Verteilung</h3>${donutHtml(items, fmtShort(sumMin(items)), centerSub)}</section>`;
   } else if (ui.statsMode === 'week') {
     const days = [];
     for (let i = 0; i < 7; i++) {
-      const d = addDays(a, i), dg = aggregate(d, addDays(d, 1));
-      const segs = filterActs(dg.byAct).map((x) => ({ color: x.act.color, min: x.min }));
-      days.push({ label: WD[i], ts: d, today: d === sod(now), total: filteredMin(dg), segs });
+      const d = addDays(a, i);
+      days.push(bucket(d, addDays(d, 1), { label: WD[i], ts: d, today: d === sod(now) }));
     }
-    h += `<section class="glass card"><h3>Wochenverlauf</h3>${barsHtml(days, ui.statsFilter === 'study')}</section>`;
-    h += `<section class="glass card"><h3>Verteilung</h3>${donutHtml(items, fmtShort(filteredMin(ag)), ui.statsFilter === 'study' ? 'Lernen' : 'gesamt')}</section>`;
+    h += `<section class="glass card"><h3>Wochenverlauf</h3>${barsHtml(days, showGoal)}</section>`;
+    h += `<section class="glass card"><h3>Verteilung</h3>${donutHtml(items, fmtShort(sumMin(items)), centerSub)}</section>`;
   } else {
     h += `<section class="glass card"><h3>Lernkalender</h3>${calendarHtml(a, b, sbd)}</section>`;
     // Wochen im Monat als Balken
     const weeks = [];
     for (let w = sow(a); w < b; w = addDays(w, 7)) {
-      const wa = Math.max(w, a), wb = Math.min(addDays(w, 7), b), wg = aggregate(wa, wb);
-      weeks.push({ label: `KW${isoWeek(w)}`, total: filteredMin(wg), today: now >= w && now < addDays(w, 7), segs: filterActs(wg.byAct).map((x) => ({ color: x.act.color, min: x.min })) });
+      weeks.push(bucket(Math.max(w, a), Math.min(addDays(w, 7), b), { label: `KW${isoWeek(w)}`, today: now >= w && now < addDays(w, 7) }));
     }
     h += `<section class="glass card"><h3>Pro Woche</h3>${barsHtml(weeks, false)}</section>`;
-    h += `<section class="glass card"><h3>Verteilung</h3>${donutHtml(items, fmtShort(filteredMin(ag)), ui.statsFilter === 'study' ? 'Lernen' : 'gesamt')}</section>`;
+    h += `<section class="glass card"><h3>Verteilung</h3>${donutHtml(items, fmtShort(sumMin(items)), centerSub)}</section>`;
   }
 
-  h += `<section class="glass card"><h3>Aufschlüsselung</h3>${breakdownHtml(items)}</section>`;
+  h += `<section class="glass card"><h3>Fach-Analyse</h3><div class="small muted" style="margin:-6px 0 10px">Lernzeit pro Fach, aufgeteilt nach Art</div>${subjectAnalysisHtml(ag)}</section>`;
+  if (ui.statsGroup === 'act') h += `<section class="glass card"><h3>Aufschlüsselung</h3>${breakdownHtml(items)}</section>`;
 
-  const subj = Object.entries(ag.bySubject).filter(([, v]) => v >= 1).sort((x, y) => y[1] - x[1]);
-  if (subj.length) {
-    const palette = ['#5E5CE6', '#BF5AF2', '#32ADE6', '#30D158', '#FF9F0A', '#FF375F', '#64D2FF', '#FFD60A'];
-    h += `<section class="glass card"><h3>Nach Fach</h3>${breakdownHtml(subj.map(([k, v], i) => ({ act: { name: k, emoji: '📘', color: palette[i % palette.length] }, min: v })))}</section>`;
+  if (ui.statsMode === 'day') {
+    const dayList = allSessions().filter((s) => s.end > a && s.start < b).sort((x, y) => x.start - y.start);
+    if (dayList.length) h += `<div class="section-title">Alle Blöcke</div><div class="list glass">${dayList.map(sessionRow).join('')}</div>`;
   }
 
   // Insights
@@ -564,7 +678,7 @@ function viewSettings() {
 
   <div class="section-title">Fächer / Module</div>
   <section class="glass card">
-    <div class="small muted" style="margin-bottom:10px">Optional: Während einer Lern-Session kannst du ein Fach antippen – so siehst du in der Statistik, wie viel Zeit in welches Modul fließt.</div>
+    <div class="small muted" style="margin-bottom:10px">Beim Start eines Lernblocks wählst du das Fach. Während des Blocks kannst du jederzeit wechseln – die Statistik zeigt dann, wie viel Zeit in welches Fach fließt. Antippen zum Entfernen.</div>
     <div class="chips left">${state.subjects.map((s, i) => `<button class="chip" data-action="delSubject" data-i="${i}">${esc(s)} ✕</button>`).join('') || '<span class="small muted">Noch keine Fächer</span>'}</div>
     <div class="subject-add"><input id="subjectIn" placeholder="z. B. Analysis I" maxlength="40" enterkeyhint="done"><button class="btn sm primary" data-action="addSubject">Hinzufügen</button></div>
   </section>
@@ -617,8 +731,12 @@ function renderStopSheet() {
   const c = sheetCtx, a = state.active, act = actOf(a);
   c.pause = clamp(c.pause, 0, Math.floor(c.gross));
   const quick = [0, 5, 10, 15, 20, 30, 45, 60].filter((q) => q <= c.gross);
+  const ps = partSessions(a, c.end);
+  const partsHtml = ps.length > 1
+    ? `<div class="form-title">Abschnitte</div><div class="parts-line left">${ps.map((p) => `<span><i style="background:${subjectColor(p.subject)}"></i>${esc(subjectName(p.subject))} · ${fmtClock(p.start)}–${fmtClock(p.end)} · ${fmtShort((p.end - p.start - p.trackedMs) / MIN)}</span>`).join('')}</div>
+       <div class="small muted" style="margin:6px 6px 0">Die Pause wird anteilig auf die Abschnitte verteilt.</div>` : '';
   const subjects = state.subjects.length && act.study
-    ? `<div class="form-title">Fach (optional)</div><div class="chips left">${state.subjects.map((s) => `<button class="chip ${c.subject === s ? 'on' : ''}" data-action="stopSubject" data-v="${esc(s)}">${esc(s)}</button>`).join('')}</div>` : '';
+    ? `<div class="form-title">${ps.length > 1 ? 'Fach (letzter Abschnitt)' : 'Fach'}</div><div class="chips left">${state.subjects.map((s) => `<button class="chip subj ${c.subject === s ? 'on' : ''}" style="--sc:${subjectColor(s)}" data-action="stopSubject" data-v="${esc(s)}">${esc(s)}</button>`).join('')}</div>` : '';
   $('#sheetContent').innerHTML = `
     <h2>${act.emoji} ${esc(act.name)} beenden</h2>
     <div class="sub">${fmtClock(a.start)} – ${fmtClock(c.end)} · ${fmtDur(c.gross)} gesamt</div>
@@ -630,6 +748,7 @@ function renderStopSheet() {
     </div>
     <div class="chips">${quick.map((q) => `<button class="chip ${c.pause === q ? 'on' : ''}" data-action="stopPauseSet" data-v="${q}">${q}</button>`).join('')}</div>
     <div class="net-preview">Netto ${act.study ? 'gelernt' : 'erfasst'}: <b>${fmtDur(c.gross - c.pause)}</b></div>
+    ${partsHtml}
     ${subjects}
     <div class="form-title">Notiz (optional)</div>
     <div class="form"><div class="field field-full"><input id="stopNote" placeholder="z. B. Blatt 5, Aufgabe 1–3" maxlength="120" value="${esc(c.note || '')}"></div></div>
@@ -765,12 +884,52 @@ function deleteCat() {
 }
 
 /* ---------------- Aktionen ---------------- */
-function startAct(key) {
+function startAct(key, subject = null) {
   const act = ACTS[key];
   if (!act) return;
-  state.active = { id: uid(), cat: act.cat, sub: act.sub, subject: null, start: Date.now(), pauseMs: 0, pausedAt: null };
+  const now = Date.now();
+  state.active = { id: uid(), cat: act.cat, sub: act.sub, subject, start: now, pauseMs: 0, pausedAt: null, parts: [{ subject, start: now, pauseMs: 0 }] };
   save(); render();
-  toast(`${act.emoji} ${act.name} gestartet`);
+  toast(`${act.emoji} ${act.name}${subject ? ' · ' + subject : ''} gestartet`);
+}
+
+// Lern-Aktivitäten fragen vor dem Start nach dem Fach.
+function requestStart(key) {
+  const act = ACTS[key];
+  if (!act) return;
+  if (act.study && state.subjects.length) openSubjectPicker(key);
+  else startAct(key);
+}
+
+function openSubjectPicker(key) {
+  const act = ACTS[key];
+  openSheet(`
+    <h2>${act.emoji} ${esc(act.name)}</h2>
+    <div class="sub">Welches Fach?</div>
+    <div class="subj-grid">
+      ${state.subjects.map((s) => `<button class="subj-btn" style="--sc:${subjectColor(s)}" data-action="pickSubject" data-key="${key}" data-v="${esc(s)}">${esc(s)}</button>`).join('')}
+      <button class="subj-btn none" data-action="pickSubject" data-key="${key}" data-v="">Ohne Fach</button>
+    </div>
+    <div class="small muted" style="text-align:center;margin-top:14px">Du kannst das Fach während des Blocks jederzeit wechseln – die Zeit wird dann pro Fach aufgeteilt.</div>`);
+}
+
+// Fach mitten im Block wechseln → neuer Abschnitt, Timer läuft weiter.
+function switchSubject(v) {
+  const a = state.active;
+  if (!a) return;
+  const parts = ensureParts(a);
+  const last = parts[parts.length - 1];
+  const now = Date.now();
+  if ((last.subject || null) === v) return;
+  if (now - last.start < 60000) {
+    last.subject = v; // gerade erst gestartet → nur umbenennen
+  } else {
+    if (a.pausedAt) { const d = now - a.pausedAt; last.pauseMs += d; a.pauseMs += d; a.pausedAt = now; }
+    parts.push({ subject: v, start: now, pauseMs: 0 });
+  }
+  a.subject = v;
+  save(); render();
+  toast(v ? `Fach gewechselt: ${v}` : 'Ohne Fach');
 }
 
 function finishActive(discard) {
@@ -778,14 +937,23 @@ function finishActive(discard) {
   if (!a) return;
   if (!discard) {
     const note = ($('#stopNote')?.value || '').trim();
-    state.sessions.push({ id: a.id, cat: a.cat, sub: a.sub, subject: c.subject || null, start: a.start, end: c.end, pauseMin: c.pause, note });
+    const ps = partSessions(a, c.end);
+    ps[ps.length - 1].subject = c.subject || null;
+    const G = ps.reduce((s, p) => s + (p.end - p.start), 0) || 1;
+    const extra = c.pause * MIN - ps.reduce((s, p) => s + p.trackedMs, 0);
+    ps.forEach((p, i) => {
+      const g = p.end - p.start;
+      if (ps.length > 1 && g < 30000) return; // winzige Abschnitte ignorieren
+      const pause = clamp(p.trackedMs + extra * g / G, 0, g);
+      state.sessions.push({ id: i === 0 ? a.id : uid(), cat: a.cat, sub: a.sub, subject: p.subject, start: p.start, end: p.end, pauseMin: pause / MIN, note });
+    });
   }
   state.active = null;
   const next = ui.pendingStart;
   save();
   sheetCtx = null; ui.pendingStart = null;
   document.body.classList.remove('sheet-open');
-  if (next) startAct(next);
+  if (next) requestStart(next);
   else { render(); toast(discard ? 'Verworfen' : `Gespeichert · ${fmtDur(c.gross - c.pause)}`); }
 }
 
@@ -814,19 +982,29 @@ function exportCsv() {
 const actions = {
   tile(el) {
     const key = el.dataset.key;
-    if (!state.active) return startAct(key);
+    if (!state.active) return requestStart(key);
     if (actKey(state.active.cat, state.active.sub) === key) return openStop();
     ui.pendingStart = key;
     openStop();
   },
+  pickSubject(el) {
+    const key = el.dataset.key, v = el.dataset.v || null;
+    closeSheet();
+    startAct(key, v);
+  },
   pause() {
     const a = state.active; if (!a) return;
-    if (a.pausedAt) { a.pauseMs += Date.now() - a.pausedAt; a.pausedAt = null; }
-    else a.pausedAt = Date.now();
+    const parts = ensureParts(a);
+    if (a.pausedAt) {
+      const d = Date.now() - a.pausedAt;
+      a.pauseMs += d; parts[parts.length - 1].pauseMs += d; a.pausedAt = null;
+    } else a.pausedAt = Date.now();
     save(); render();
   },
   stop() { ui.pendingStart = null; openStop(); },
-  activeSubject(el) { const v = el.dataset.v; state.active.subject = state.active.subject === v ? null : v; save(); render(); },
+  activeSubject(el) { const v = el.dataset.v; switchSubject(state.active.subject === v ? null : v); },
+  tlSeg(el) { showTlDetail(el); },
+  statsGroup(el) { ui.statsGroup = el.dataset.v; render(); },
   stopPause(el) { sheetCtx.note = $('#stopNote').value; sheetCtx.pause += Number(el.dataset.v); renderStopSheet(); },
   stopPauseSet(el) { sheetCtx.note = $('#stopNote').value; sheetCtx.pause = Number(el.dataset.v); renderStopSheet(); },
   stopSubject(el) { sheetCtx.note = $('#stopNote').value; sheetCtx.subject = sheetCtx.subject === el.dataset.v ? null : el.dataset.v; renderStopSheet(); },
@@ -889,6 +1067,19 @@ document.addEventListener('click', (e) => {
   if (el && actions[el.dataset.action]) actions[el.dataset.action](el, e);
 });
 
+// Zeitstrahl: Antippen (iPhone) oder Drüberfahren (PC) zeigt Details zum Block.
+function showTlDetail(el) {
+  const s = (TL[el.dataset.tl] || [])[Number(el.dataset.i)];
+  const box = document.getElementById(el.dataset.tl + '-d');
+  if (!s || !box) return;
+  $$(`.seg[data-tl="${el.dataset.tl}"]`).forEach((x) => x.classList.toggle('sel', x.dataset.i === el.dataset.i));
+  box.innerHTML = tlDetailHtml(s);
+}
+document.addEventListener('mouseover', (e) => {
+  const el = e.target.closest('.seg[data-tl]');
+  if (el) showTlDetail(el);
+});
+
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.id === 'subjectIn') actions.addSubject();
 });
@@ -901,7 +1092,7 @@ document.addEventListener('change', (e) => {
     const data = JSON.parse(t);
     if (!Array.isArray(data.sessions) || !Array.isArray(data.categories)) throw new Error('Format');
     if (!confirm(`Backup mit ${data.sessions.length} Sessions importieren? Aktuelle Daten werden ersetzt.`)) return;
-    state = { ...defaultState(), ...data };
+    state = migrate({ ...defaultState(), ...data });
     save(); render(); toast('Backup importiert');
   }).catch(() => toast('Ungültige Backup-Datei')).finally(() => { e.target.value = ''; });
 });
