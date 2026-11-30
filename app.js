@@ -18,11 +18,13 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const DEFAULT_SUBJECTS = ['Mechanik', 'EDMS', 'Chemie', 'Analysis', 'Informatik'];
 const UEBUNG_SUB = { id: 'uebung', name: 'Übungsstunde', emoji: '👥', color: '#30D158' };
 const NO_SUBJ = '__none__';
+// Läuft automatisch, sobald kein anderer Block mehr läuft.
+const PAUSE_CAT = { id: 'pause', name: 'Pause', emoji: '☕️', color: '#AC8E68', study: false, idle: true, archived: false, subs: [] };
 const SUBJ_PALETTE = ['#FF9F0A', '#30D158', '#32ADE6', '#BF5AF2', '#FF375F', '#5E5CE6', '#64D2FF', '#FFD60A', '#AC8E68'];
 
 function defaultState() {
   return {
-    v: 2,
+    v: 3,
     settings: { goalMin: 240 },
     categories: [
       {
@@ -35,7 +37,8 @@ function defaultState() {
         ]
       },
       { id: 'hoersaal', name: 'Vorlesung (Hörsaal)', emoji: '🏛️', color: '#FF9F0A', study: true, archived: false, subs: [] },
-      { id: 'gym', name: 'Gym', emoji: '🏋️', color: '#FF375F', study: false, archived: false, subs: [] }
+      { id: 'gym', name: 'Gym', emoji: '🏋️', color: '#FF375F', study: false, archived: false, subs: [] },
+      { ...PAUSE_CAT }
     ],
     subjects: DEFAULT_SUBJECTS.slice(),
     sessions: [],
@@ -50,6 +53,10 @@ function migrate(s) {
     if (lernen && !lernen.subs.some((x) => x.id === UEBUNG_SUB.id)) lernen.subs.push({ ...UEBUNG_SUB });
     for (const sub of DEFAULT_SUBJECTS) if (!s.subjects.includes(sub)) s.subjects.push(sub);
     s.v = 2;
+  }
+  if (s.v < 3) {
+    if (!s.categories.some((c) => c.idle)) s.categories.push({ ...PAUSE_CAT });
+    s.v = 3;
   }
   return s;
 }
@@ -131,9 +138,9 @@ function dayLabel(t) {
 function buildActs() {
   const map = {};
   for (const c of state.categories) {
-    map[c.id] = { key: c.id, cat: c.id, sub: null, name: c.name, emoji: c.emoji, color: c.color, study: !!c.study, catName: c.name, archived: !!c.archived };
+    map[c.id] = { key: c.id, cat: c.id, sub: null, name: c.name, emoji: c.emoji, color: c.color, study: !!c.study, idle: !!c.idle, catName: c.name, archived: !!c.archived };
     for (const s of c.subs || []) {
-      map[c.id + '/' + s.id] = { key: c.id + '/' + s.id, cat: c.id, sub: s.id, name: s.name, emoji: s.emoji || c.emoji, color: s.color || c.color, study: !!c.study, catName: c.name, archived: !!c.archived };
+      map[c.id + '/' + s.id] = { key: c.id + '/' + s.id, cat: c.id, sub: s.id, name: s.name, emoji: s.emoji || c.emoji, color: s.color || c.color, study: !!c.study, idle: !!c.idle, catName: c.name, archived: !!c.archived };
     }
   }
   return map;
@@ -326,7 +333,7 @@ function activeCard() {
     <div class="timer-sub" id="timerSub">${pauseText()}</div>
     ${chips}
     <div class="active-btns">
-      <button class="btn" data-action="pause">${a.pausedAt ? '▶︎ Weiter' : '❚❚ Pause'}</button>
+      ${act.idle ? '' : `<button class="btn" data-action="pause">${a.pausedAt ? '▶︎ Weiter' : '❚❚ Pause'}</button>`}
       <button class="btn danger" data-action="stop">■ Beenden</button>
     </div>
   </section>`;
@@ -729,7 +736,7 @@ function openStop() {
 }
 function renderStopSheet() {
   const c = sheetCtx, a = state.active, act = actOf(a);
-  c.pause = clamp(c.pause, 0, Math.floor(c.gross));
+  c.pause = act.idle ? 0 : clamp(c.pause, 0, Math.floor(c.gross));
   const quick = [0, 5, 10, 15, 20, 30, 45, 60].filter((q) => q <= c.gross);
   const ps = partSessions(a, c.end);
   const partsHtml = ps.length > 1
@@ -740,6 +747,7 @@ function renderStopSheet() {
   $('#sheetContent').innerHTML = `
     <h2>${act.emoji} ${esc(act.name)} beenden</h2>
     <div class="sub">${fmtClock(a.start)} – ${fmtClock(c.end)} · ${fmtDur(c.gross)} gesamt</div>
+    ${act.idle ? `<div class="small muted" style="text-align:center;margin-top:-6px">Nach dem Beenden läuft nichts mehr, bis du einen neuen Block startest.</div>` : `
     <div class="lbl-q">Wie lange hast du zwischendurch Pause gemacht?</div>
     <div class="stepper">
       <button data-action="stopPause" data-v="-5">−</button>
@@ -747,7 +755,7 @@ function renderStopSheet() {
       <button data-action="stopPause" data-v="5">+</button>
     </div>
     <div class="chips">${quick.map((q) => `<button class="chip ${c.pause === q ? 'on' : ''}" data-action="stopPauseSet" data-v="${q}">${q}</button>`).join('')}</div>
-    <div class="net-preview">Netto ${act.study ? 'gelernt' : 'erfasst'}: <b>${fmtDur(c.gross - c.pause)}</b></div>
+    <div class="net-preview">Netto ${act.study ? 'gelernt' : 'erfasst'}: <b>${fmtDur(c.gross - c.pause)}</b></div>`}
     ${partsHtml}
     ${subjects}
     <div class="form-title">Notiz (optional)</div>
@@ -823,6 +831,7 @@ function readCatDraft() {
   d.emoji = $('#cEmoji').value.trim() || '⭐️';
   d.color = $('#cColor').value;
   d.study = $('#cStudy').checked;
+  d.idle = $('#cIdle').checked;
   $$('.sub-row').forEach((row, i) => {
     const s = d.subs[i];
     s.name = $('.sname', row).value.trim();
@@ -840,6 +849,7 @@ function renderCatSheet() {
       <div class="field"><label>Emoji</label><input id="cEmoji" class="emoji-in" value="${esc(d.emoji)}" maxlength="4"></div>
       <div class="field"><label>Farbe</label><input type="color" id="cColor" value="${d.color}"></div>
       <div class="field"><label>Zählt als Lernzeit</label><label class="toggle"><input type="checkbox" id="cStudy" ${d.study ? 'checked' : ''}><span></span></label></div>
+      <div class="field"><label>Läuft automatisch, wenn nichts anderes läuft</label><label class="toggle"><input type="checkbox" id="cIdle" ${d.idle ? 'checked' : ''}><span></span></label></div>
     </div>
     <div class="form-title">Unterteilungen (optional)</div>
     <div class="form">
@@ -865,6 +875,7 @@ function saveCat() {
     d.id = uid();
     state.categories.push(d);
   }
+  if (d.idle) state.categories.forEach((x) => { if (x.id !== d.id) x.idle = false; }); // nur eine Auto-Kategorie
   save(); closeSheet(); render(); toast('Kategorie gespeichert');
 }
 function deleteCat() {
@@ -884,9 +895,32 @@ function deleteCat() {
 }
 
 /* ---------------- Aktionen ---------------- */
+// Laufenden Block ohne Dialog speichern (für die automatische Pause).
+function commitActiveSilently(end = Date.now()) {
+  const a = state.active;
+  if (!a) return;
+  partSessions(a, end).forEach((p, i) => {
+    if (p.end - p.start < 30000) return;
+    state.sessions.push({ id: i === 0 ? a.id : uid(), cat: a.cat, sub: a.sub, subject: p.subject, start: p.start, end: p.end, pauseMin: p.trackedMs / MIN, note: '' });
+  });
+  state.active = null;
+}
+
+const idleCat = () => state.categories.find((c) => c.idle && !c.archived);
+
+// Startet die Pause, wenn gerade nichts läuft.
+function startIdle() {
+  const c = idleCat();
+  if (!c || state.active) return;
+  const now = Date.now();
+  state.active = { id: uid(), cat: c.id, sub: null, subject: null, start: now, pauseMs: 0, pausedAt: null, parts: [{ subject: null, start: now, pauseMs: 0 }] };
+  save();
+}
+
 function startAct(key, subject = null) {
   const act = ACTS[key];
   if (!act) return;
+  if (state.active && actOf(state.active).idle) commitActiveSilently();
   const now = Date.now();
   state.active = { id: uid(), cat: act.cat, sub: act.sub, subject, start: now, pauseMs: 0, pausedAt: null, parts: [{ subject, start: now, pauseMs: 0 }] };
   save(); render();
@@ -948,13 +982,19 @@ function finishActive(discard) {
       state.sessions.push({ id: i === 0 ? a.id : uid(), cat: a.cat, sub: a.sub, subject: p.subject, start: p.start, end: p.end, pauseMin: pause / MIN, note });
     });
   }
+  const wasIdle = actOf(a).idle;
   state.active = null;
   const next = ui.pendingStart;
+  if (!next && !wasIdle) startIdle();
   save();
   sheetCtx = null; ui.pendingStart = null;
   document.body.classList.remove('sheet-open');
   if (next) requestStart(next);
-  else { render(); toast(discard ? 'Verworfen' : `Gespeichert · ${fmtDur(c.gross - c.pause)}`); }
+  else {
+    render();
+    const msg = discard ? 'Verworfen' : `Gespeichert · ${fmtDur(c.gross - c.pause)}`;
+    toast(state.active ? `${msg} · ☕️ Pause läuft` : msg);
+  }
 }
 
 function share(filename, text, mime) {
@@ -984,6 +1024,7 @@ const actions = {
     const key = el.dataset.key;
     if (!state.active) return requestStart(key);
     if (actKey(state.active.cat, state.active.sub) === key) return openStop();
+    if (actOf(state.active).idle) return requestStart(key); // Pause endet beim Start automatisch
     ui.pendingStart = key;
     openStop();
   },

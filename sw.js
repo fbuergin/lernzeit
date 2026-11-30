@@ -1,6 +1,6 @@
 // Service Worker: macht die App komplett offline-fähig.
 // Bei Updates einfach CACHE-Version hochzählen.
-const CACHE = 'lernzeit-v2';
+const CACHE = 'lernzeit-v3';
 const ASSETS = [
   './',
   './index.html',
